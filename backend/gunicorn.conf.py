@@ -20,3 +20,11 @@ threads = int(os.getenv("GUNICORN_THREADS", "4"))
 # Doit rester > à la somme des timeouts wineapi d'une requête (identification
 # texte = identify + detail). 120 s laisse une marge confortable.
 timeout = int(os.getenv("GUNICORN_TIMEOUT", "120"))
+# Fichier de battement de cœur des workers en mémoire plutôt que sur le disque du
+# conteneur : sur un NAS à disques mécaniques (overlayfs), une écriture lente sur
+# ce fichier peut faire tuer à tort un worker sain. Recommandation de la doc
+# gunicorn pour Docker. Repli sur le défaut hors Linux (pas de /dev/shm).
+worker_tmp_dir = os.getenv("GUNICORN_WORKER_TMP_DIR") or ("/dev/shm" if os.path.isdir("/dev/shm") else None)
+# Pas de `max_requests` (recyclage périodique des workers) : un worker recyclé
+# emporterait le thread d'un chargement de catalogue en cours (TacheImport), qui
+# resterait « en cours » pour toujours et bloquerait les imports suivants.

@@ -3,6 +3,7 @@ Django settings for the Cave à Vin API project.
 """
 
 import os
+import re
 from datetime import timedelta
 from pathlib import Path
 
@@ -92,6 +93,9 @@ INSTALLED_APPS = [
 ]
 
 MIDDLEWARE = [
+    # En tête : répond à /api/sante/ avant la validation du Host (cf. config/sante.py),
+    # pour que le HEALTHCHECK du conteneur reste vert quel que soit ALLOWED_HOSTS.
+    "config.sante.SanteMiddleware",
     "django.middleware.security.SecurityMiddleware",
     # Sert les fichiers statiques (CSS/JS de l'admin, Swagger UI) directement
     # depuis Gunicorn quand DEBUG=False — évite d'avoir à ajouter nginx pour un
@@ -191,6 +195,22 @@ STORAGES = {
 SPA_DIR = BASE_DIR / "spa"
 if SPA_DIR.exists():
     WHITENOISE_ROOT = SPA_DIR
+
+# Fichiers dont le nom porte l'empreinte du contenu : mis en cache un an par le
+# navigateur (`immutable`), sans revalidation. Par défaut WhiteNoise ne reconnaît
+# que les statiques Django (/static/…, manifeste) ; les assets du SPA, servis depuis
+# WHITENOISE_ROOT, repartaient avec max-age=60 — soit une revalidation de chaque
+# bundle à chaque ouverture de l'app, coûteuse en 4G derrière le reverse proxy.
+# Le réglage remplace le test par défaut : il couvre donc les deux familles.
+_ASSET_VITE = re.compile(r"^/assets/.+-[0-9A-Za-z_-]{8,}\.\w+$")
+_STATIQUE_VERSIONNE = re.compile(r"^/static/.+\.[0-9a-f]{12}\.\w+$")
+
+
+def _fichier_immuable(chemin, url):
+    return bool(_ASSET_VITE.match(url) or _STATIQUE_VERSIONNE.match(url))
+
+
+WHITENOISE_IMMUTABLE_FILE_TEST = _fichier_immuable
 
 DEFAULT_AUTO_FIELD = "django.db.models.BigAutoField"
 

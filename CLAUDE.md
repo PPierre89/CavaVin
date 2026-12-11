@@ -46,7 +46,7 @@ CavaVin/
 │   │   ├── auth.tsx             # AuthProvider (JWT in localStorage)
 │   │   └── types.ts             # shared TS types mirroring API payloads
 │   └── e2e/                     # Playwright end-to-end tests (API mocked via page.route)
-├── docker-compose.yml           # pulls ghcr.io/ppierre89/cavavin:latest (no local build)
+├── docker-compose.yml           # pulls ghcr.io/ppierre89/cavavin (no local build); NAS/NPM guide in docs/deploiement-nas.md
 ├── .env.example                 # copy to .env; holds secrets like WINEAPI_KEY
 └── .github/workflows/           # ci.yml (tests+coverage, front build, e2e) · docker.yml (image)
 ```
@@ -147,6 +147,29 @@ whether to offer sign-up, and staff create accounts via `POST /api/admin-panel/u
   `Image.open`), and the upload serializer checks the *content* with `format_reel`, not the
   declared `content_type`.
 - The fiche's lazy wineapi enrichment only runs for authenticated users (the fiche is public).
+
+### Container runtime (NAS deployment) — `docs/deploiement-nas.md`
+- **Never root at runtime.** `backend/docker-entrypoint.sh` starts as root only to realign the
+  `cavavin` user on `PUID`/`PGID` (the NAS user owning `data/`) and chown files in the data volume
+  that are not theirs, then re-execs itself via `setpriv`. Startup = `migrate` + `ensure_superuser`
+  (+ backup scheduler) + `exec` CMD. Docs show one-off commands as `docker compose exec -u cavavin`:
+  a root `exec` creates root-owned files (repaired on next start, but SQLite may refuse writes until
+  then).
+- **Statics are built, not collected at startup**: `collectstatic` and `whitenoise.compress spa`
+  run in the Dockerfile. Don't move them back into the compose `command` or the entrypoint. Old
+  composes that still mount `staticfiles_data` and run collectstatic keep working (entrypoint chowns
+  `/app/staticfiles`).
+- **Health probe** `/api/sante/` is answered by `config.sante.SanteMiddleware`, **first** in
+  `MIDDLEWARE`, i.e. before Host validation — production `ALLOWED_HOSTS` often holds only the public
+  domain, and the old probe on `/` went 400/unhealthy. Keep it first and its response constant.
+- **Caching**: `WHITENOISE_IMMUTABLE_FILE_TEST` (`settings._fichier_immuable`) *replaces* WhiteNoise's
+  default test, so it must keep covering both Vite assets (`/assets/name-<hash>.ext`) and manifest
+  statics (`/static/….<12 hex>.ext`).
+- **Backups**: `manage.py sauvegarder` = `VACUUM INTO` a `.partiel` file → `PRAGMA quick_check` →
+  rename → rotation (`--garder`). `planificateur_sauvegarde.py` (stdlib only, no Django import) runs
+  it daily at `CAVAVIN_SAUVEGARDE_HEURE`. A raw copy of `db.sqlite3` under WAL is not a backup.
+- **gunicorn**: `worker_tmp_dir=/dev/shm`; deliberately **no `max_requests`** — recycling a worker
+  would kill an in-flight catalogue-load thread and leave its `TacheImport` stuck `EN_COURS`.
 
 ### Pure business logic (keep it DB-free and tested)
 Three modules hold the domain rules as pure functions — no DB access, unit-tested directly:

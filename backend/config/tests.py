@@ -4,7 +4,7 @@ from django.conf import settings
 from django.contrib.auth import get_user_model
 from django.core.cache import cache
 from django.core.files.uploadedfile import SimpleUploadedFile
-from django.test import SimpleTestCase, override_settings
+from django.test import SimpleTestCase, TestCase, TransactionTestCase, override_settings
 from django.urls import reverse
 from rest_framework import status
 from rest_framework.test import APITestCase
@@ -480,3 +480,151 @@ class AdminImportLwinTests(APITestCase):
         self.assertEqual(resp.data["total"], 2)
         self.assertEqual(ReferenceLwin.objects.count(), 2)
         self.assertEqual(ReferenceLwin.objects.get(lwin="1055555").couleur, "BULLES")
+
+
+class SanteTests(TestCase):
+    """``/api/sante/`` répond avant la validation du Host : le HEALTHCHECK du
+    conteneur (qui vise 127.0.0.1) reste vert même quand ALLOWED_HOSTS ne
+    contient que le domaine public du reverse proxy."""
+
+    @override_settings(ALLOWED_HOSTS=["cave.exemple.duckdns.org"])
+    def test_repond_quel_que_soit_le_host(self):
+        reponse = self.client.get("/api/sante/", HTTP_HOST="127.0.0.1:8000")
+        self.assertEqual(reponse.status_code, 200)
+        self.assertEqual(reponse.content, b"ok")
+        self.assertEqual(reponse["Cache-Control"], "no-store")
+
+    @override_settings(ALLOWED_HOSTS=["cave.exemple.duckdns.org"])
+    def test_le_reste_de_l_app_valide_toujours_le_host(self):
+        """Le contournement ne vaut que pour la sonde."""
+        reponse = self.client.get("/api/cuvees/", HTTP_HOST="127.0.0.1:8000")
+        self.assertEqual(reponse.status_code, 400)
+
+    def test_base_illisible_donne_503(self):
+        with patch("config.sante.connection") as connexion:
+            connexion.cursor.side_effect = Exception("disque perdu")
+            reponse = self.client.get("/api/sante/")
+        self.assertEqual(reponse.status_code, 503)
+        self.assertNotIn(b"disque", reponse.content)
+
+    def test_autre_methode_suit_le_chemin_normal(self):
+        reponse = self.client.post("/api/sante/")
+        self.assertEqual(reponse.status_code, 404)
+
+
+class SauvegardeTests(TransactionTestCase):
+    """``manage.py sauvegarder`` : instantané VACUUM INTO vérifié, puis rotation."""
+
+    def setUp(self):
+        import tempfile
+        from pathlib import Path
+
+        self._tmp = tempfile.TemporaryDirectory()
+        self.dossier = Path(self._tmp.name)
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def _sauvegarder(self, **options):
+        from io import StringIO
+
+        from django.core.management import call_command
+
+        sortie = StringIO()
+        call_command("sauvegarder", dossier=str(self.dossier), stdout=sortie, **options)
+        return sortie.getvalue()
+
+    def test_instantane_lisible_et_complet(self):
+        import sqlite3
+
+        Parametre.objects.create(cle="TEMOIN_SAUVEGARDE", valeur="présent")
+        self._sauvegarder()
+        (fichier,) = self.dossier.glob("cavavin-*.sqlite3")
+        copie = sqlite3.connect(fichier)
+        try:
+            valeur = copie.execute(
+                "SELECT valeur FROM catalog_parametre WHERE cle = 'TEMOIN_SAUVEGARDE'"
+            ).fetchone()
+        finally:
+            copie.close()
+        self.assertEqual(valeur, ("présent",))
+        self.assertEqual(list(self.dossier.glob("*.partiel")), [])
+
+    def test_rotation_garde_les_plus_recents(self):
+        for jour in ("20260101-030000", "20260102-030000", "20260103-030000"):
+            (self.dossier / f"cavavin-{jour}.sqlite3").write_bytes(b"ancien")
+        self._sauvegarder(garder=2)
+        restants = sorted(p.name for p in self.dossier.glob("cavavin-*.sqlite3"))
+        self.assertEqual(len(restants), 2)
+        self.assertEqual(restants[0], "cavavin-20260103-030000.sqlite3")
+
+    def test_garder_zero_ne_supprime_rien(self):
+        (self.dossier / "cavavin-20200101-000000.sqlite3").write_bytes(b"ancien")
+        self._sauvegarder(garder=0)
+        self.assertEqual(len(list(self.dossier.glob("cavavin-*.sqlite3"))), 2)
+
+    def test_instantane_corrompu_rejete_sans_rien_remplacer(self):
+        from django.core.management.base import CommandError
+
+        (self.dossier / "cavavin-20200101-000000.sqlite3").write_bytes(b"bon")
+        with patch("sqlite3.connect") as connecter:
+            connecter.return_value.execute.return_value.fetchone.return_value = ("corrompu",)
+            with self.assertRaises(CommandError):
+                self._sauvegarder(garder=1)
+        self.assertEqual(
+            [p.name for p in self.dossier.iterdir()], ["cavavin-20200101-000000.sqlite3"]
+        )
+
+
+class PlanificateurSauvegardeTests(SimpleTestCase):
+    def test_lecture_de_l_heure(self):
+        from planificateur_sauvegarde import lire_heure
+
+        self.assertEqual(lire_heure("03:30"), (3, 30))
+        self.assertEqual(lire_heure(" 4:05 "), (4, 5))
+        for invalide in ("", "24:00", "3h30", "03:60", "demain"):
+            with self.subTest(invalide=invalide):
+                self.assertIsNone(lire_heure(invalide))
+
+    def test_prochaine_echeance(self):
+        from datetime import datetime
+
+        from planificateur_sauvegarde import prochaine_echeance
+
+        self.assertEqual(
+            prochaine_echeance(datetime(2026, 12, 11, 2, 0), 3, 30), datetime(2026, 12, 11, 3, 30)
+        )
+        # Heure passée (ou pile atteinte) : le lendemain, jamais deux fois le même jour.
+        self.assertEqual(
+            prochaine_echeance(datetime(2026, 12, 11, 3, 30), 3, 30), datetime(2026, 12, 12, 3, 30)
+        )
+        self.assertEqual(
+            prochaine_echeance(datetime(2026, 12, 31, 23, 0), 3, 30), datetime(2027, 1, 1, 3, 30)
+        )
+
+
+class CacheAssetsTests(SimpleTestCase):
+    """Les fichiers à empreinte (assets Vite, statiques Django versionnés) sont
+    servis `immutable` ; tout le reste garde un cache court."""
+
+    def test_familles(self):
+        from config.settings import _fichier_immuable
+
+        immuables = (
+            "/assets/index-Bt6CbO70.js",
+            "/assets/esm-DD3NWjwa.js",
+            "/assets/index-DT5jYpGP.css",
+            "/static/admin/css/base.428a30193bdc.css",
+        )
+        courts = (
+            "/index.html",
+            "/static/admin/css/base.css",
+            "/assets/logo.svg",
+            "/favicon-mobile12.png",
+        )
+        for url in immuables:
+            with self.subTest(url=url):
+                self.assertTrue(_fichier_immuable("", url))
+        for url in courts:
+            with self.subTest(url=url):
+                self.assertFalse(_fichier_immuable("", url))

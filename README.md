@@ -57,7 +57,7 @@ docker compose up         # tire ghcr.io/ppierre89/cavavin:latest — aucun buil
 ```
 
 L'app est sur http://localhost:8000/. Le conteneur applique les migrations et sert les statiques
-tout seul. Créez le compte administrateur : `docker compose exec app python manage.py createsuperuser`
+tout seul. Créez le compte administrateur : `docker compose exec -u cavavin app python manage.py createsuperuser`
 (ou `DJANGO_SUPERUSER_*` dans `.env`). L'inscription en libre-service est **fermée par défaut** :
 l'administrateur crée les autres comptes depuis le panneau d'administration, ou rouvre l'inscription
 avec `DJANGO_INSCRIPTION_OUVERTE=True`.
@@ -146,7 +146,7 @@ puis recadrage sur la zone de texte relu en pleine résolution — une bouteille
 cadre ou une photo pivotée restent identifiables.
 
 ```bash
-docker compose exec app python manage.py import_lwin /chemin/LWINdatabase.xlsx  # idempotent, ~1 min
+docker compose exec -u cavavin app python manage.py import_lwin /chemin/LWINdatabase.xlsx  # idempotent, ~1 min
 ```
 
 Le même import est aussi disponible **par upload** depuis le panneau d'administration (section
@@ -160,11 +160,11 @@ l'API répond aussitôt le fichier reçu et traite en tâche de fond, le panneau
 
 ```bash
 # sur l'installation qui a déjà le catalogue
-docker compose exec app python manage.py exporter_catalogue /data/catalogue.sqlite3
+docker compose exec -u cavavin app python manage.py exporter_catalogue /data/catalogue.sqlite3
 # --sans-observations pour un fichier bien plus léger (fiche exacte, mais sans provenance)
 
 # sur la nouvelle installation : upload dans le panneau d'admin, ou en ligne de commande
-docker compose exec app python manage.py charger_catalogue /data/catalogue.sqlite3
+docker compose exec -u cavavin app python manage.py charger_catalogue /data/catalogue.sqlite3
 ```
 
 **Remplir le catalogue d'un coup — X-Wines.** Là où LWIN apporte des *identités* de vins (pour la
@@ -177,7 +177,7 @@ la première utilisation.
 ```bash
 # Fichier XWines_*_wines.csv : https://www.kaggle.com/datasets/rogerioxavier/x-wines-slim-version
 #                    version complète : https://github.com/rogerioxavier/X-Wines
-docker compose exec app python manage.py import_xwines /chemin/XWines_Full_100K_wines.csv
+docker compose exec -u cavavin app python manage.py import_xwines /chemin/XWines_Full_100K_wines.csv
 ```
 
 Idempotent et **reprenable** : une seconde passe saute les vins déjà connus (comptez ~12 min pour les
@@ -194,8 +194,8 @@ La commande les réconcilie hors ligne — elle pose le code LWIN, l'appellation
 les cuvées qui n'en ont pas :
 
 ```bash
-docker compose exec app python manage.py apparier_lwin --simuler   # bilan, sans rien écrire
-docker compose exec app python manage.py apparier_lwin
+docker compose exec -u cavavin app python manage.py apparier_lwin --simuler   # bilan, sans rien écrire
+docker compose exec -u cavavin app python manage.py apparier_lwin
 ```
 
 Effet direct : la recherche dynamique ci-dessus enrichit ses suggestions en joignant le code LWIN de la
@@ -212,7 +212,7 @@ n'est pas isolable est ignorée. Voir [`docs/datasets-kaggle.md`](docs/datasets-
 mesures et les réserves.
 
 ```bash
-docker compose exec app python manage.py import_catalogue_marchand /chemin/WineDataset.csv
+docker compose exec -u cavavin app python manage.py import_catalogue_marchand /chemin/WineDataset.csv
 ```
 
 **Exports de notes scrapés (Vivino, wine.com).** `manage.py import_vivino` ingère les exports de
@@ -223,8 +223,8 @@ du mainteneur : voir [`docs/datasets-kaggle.md`](docs/datasets-kaggle.md) §6, q
 les licences de chaque source et les garde-fous. La commande **exige** un canal préfixé `scrape:`.
 
 ```bash
-docker compose exec app python manage.py import_vivino /chemin/export.csv
-docker compose exec app python manage.py import_vivino /chemin/vivno_dataset.csv \
+docker compose exec -u cavavin app python manage.py import_vivino /chemin/export.csv
+docker compose exec -u cavavin app python manage.py import_vivino /chemin/vivno_dataset.csv \
     --canal scrape:winecom --devise USD
 ```
 
@@ -345,17 +345,28 @@ Trois workflows GitHub Actions sur chaque PR vers `main` et sur `main` :
 L'image est publiée automatiquement ; le NAS n'a besoin que de `docker-compose.yml` + `.env`.
 
 1. Dans `.env` : `DJANGO_SECRET_KEY` (valeur forte), `DJANGO_ALLOWED_HOSTS` (IP/nom du NAS),
-   `ANTHROPIC_API_KEY` (recommandé — identification par photo via Claude), `WINEAPI_KEY`
-   (optionnel). Sans clé, importez le dump LWIN (voir « API — points clés ») pour garder une
-   identification gratuite.
-2. `docker compose up -d` puis `docker compose exec app python manage.py createsuperuser`.
-3. Accès : `http://<ip-du-nas>:8000/`. La base SQLite persiste dans le volume Docker `data`.
+   `PUID`/`PGID` (utilisateur du NAS propriétaire du dossier), `ANTHROPIC_API_KEY` (recommandé —
+   identification par photo via Claude), `WINEAPI_KEY` (optionnel). Sans clé, importez le dump
+   LWIN (voir « API — points clés ») pour garder une identification gratuite.
+2. `docker compose up -d` puis `docker compose exec -u cavavin app python manage.py createsuperuser`.
+3. Accès : `http://<ip-du-nas>:8000/`. La base SQLite et les photos persistent dans `data/`.
 
 **Mises à jour** : `docker compose pull && docker compose up -d`.
 
-> Sert du HTTP simple (accès LAN). Pour une exposition Internet, terminez le TLS via un reverse
-> proxy et mettez `DJANGO_TRUST_PROXY_SSL=True` (cookies sécurisés, et identification des clients
-> par l'en-tête `X-Forwarded-For` du proxy : `DJANGO_NUM_PROXIES`, 1 par défaut dans ce cas).
+**Exposition Internet** : derrière Nginx Proxy Manager (TLS, réseau Docker partagé, admin
+réservé au LAN, délais, DNS local du routeur), suivez [`docs/deploiement-nas.md`](docs/deploiement-nas.md).
+
+**Exploitation** :
+
+- L'app ne tourne jamais en root : l'entrypoint aligne l'utilisateur `cavavin` sur `PUID`/`PGID`,
+  répare la propriété de `data/`, puis abandonne ses privilèges. Les commandes ponctuelles se
+  lancent donc avec `docker compose exec -u cavavin app …`.
+- `CAVAVIN_SAUVEGARDE_HEURE=04:15` écrit chaque nuit un instantané cohérent et vérifié de la base
+  dans `data/sauvegardes/` (à faire copier par la sauvegarde du NAS, plutôt que `db.sqlite3` en
+  cours d'écriture). À la main : `manage.py sauvegarder`.
+- Sonde de santé `/api/sante/` (utilisée par le `HEALTHCHECK`), indépendante de
+  `DJANGO_ALLOWED_HOSTS`.
+- Statiques collectés et précompressés dans l'image ; assets à empreinte servis `immutable`.
 
 **Sécurité au démarrage** : hors `DJANGO_DEBUG=True`, l'app refuse de démarrer si
 `DJANGO_SECRET_KEY` est absente ou vaut une valeur d'exemple publique. Le cache (limites anti-abus,
