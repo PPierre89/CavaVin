@@ -2,15 +2,16 @@ services:
   app:
     # Tout-en-un : Django + gunicorn avec SQLite. Aucun service de base séparé,
     # donc aucun réseau inter-conteneurs à gérer (déploiement mono-conteneur).
-    # Image publiée sur ghcr.io à chaque merge sur main (.github/workflows/docker.yml).
-    image: ghcr.io/ppierre89/cavavin:latest
+    # Image publiée sur ghcr.io à chaque release (.github/workflows/docker.yml).
+    # CAVAVIN_TAG épingle une version (ex. 0.10 = correctifs de la 0.10 seulement).
+    image: ghcr.io/ppierre89/cavavin:${CAVAVIN_TAG:-latest}
+    # Nom fixe : c'est l'hôte que vise un reverse proxy branché sur le même réseau
+    # Docker (Nginx Proxy Manager : « Forward Hostname » = cavavin, port 8000).
+    container_name: cavavin
     restart: unless-stopped
-    # migrate + collectstatic à chaque démarrage, puis gunicorn.
-    # migrate -> création auto de l'admin (si vars définies) -> collectstatic -> gunicorn.
-    # Réglages gunicorn (timeout 120, threads 4...) dans backend/gunicorn.conf.py,
-    # chargé automatiquement : les appels d'enrichissement wineapi (identification
-    # texte/image) peuvent être lents ; sans ça gunicorn tue le worker à 30 s.
-    command: sh -c "python manage.py migrate && python manage.py ensure_superuser && python manage.py collectstatic --noinput && gunicorn config.wsgi:application -c gunicorn.conf.py"
+    # Pas de `command:` : l'entrypoint de l'image enchaîne migrations, compte admin
+    # éventuel et sauvegarde planifiée, puis lance gunicorn (timeout 120, threads 4…,
+    # cf. backend/gunicorn.conf.py). Les statiques sont déjà collectés dans l'image.
     environment:
       # Obligatoire : signe les jetons de connexion. Sans valeur, compose s'arrête
       # avec ce message (et l'app refuse aussi de démarrer avec une valeur d'exemple).
@@ -31,14 +32,41 @@ services:
       DJANGO_SUPERUSER_EMAIL: ${DJANGO_SUPERUSER_EMAIL:-}
       # Base SQLite stockée sur le volume `data` -> persiste à la recréation du conteneur.
       SQLITE_PATH: /data/db.sqlite3
+      # L'app tourne sous cet uid/gid (jamais root) : mettez ceux de l'utilisateur
+      # du NAS propriétaire du dossier, pour que data/ reste lisible et sauvegardable
+      # depuis le NAS. `id <utilisateur>` en SSH les donne (souvent 1000 pour le
+      # premier compte ; Synology DSM utilise plutôt 1026/100).
+      PUID: ${PUID:-1000}
+      PGID: ${PGID:-1000}
+      TZ: ${TZ:-Europe/Paris}
+      # Sauvegarde quotidienne cohérente de la base dans data/sauvegardes/ à cette
+      # heure (HH:MM, heure de TZ). Vide = désactivée. GARDER = nombre d'instantanés.
+      CAVAVIN_SAUVEGARDE_HEURE: ${CAVAVIN_SAUVEGARDE_HEURE:-}
+      CAVAVIN_SAUVEGARDE_GARDER: ${CAVAVIN_SAUVEGARDE_GARDER:-7}
     volumes:
-      # Bind mounts relatifs au dossier du compose : la base SQLite et les fichiers
-      # statiques restent visibles dans le dossier du projet (sauvegarde = copier le
-      # dossier). Les répertoires sont créés au premier démarrage.
+      # Bind mount relatif au dossier du compose : la base SQLite, les photos
+      # d'étiquette, le cache et les sauvegardes restent visibles dans le dossier du
+      # projet. Pour une copie fiable à chaud, sauvegardez data/sauvegardes/ (cf.
+      # CAVAVIN_SAUVEGARDE_HEURE) plutôt que db.sqlite3, en cours d'écriture.
       - ./data:/data
-      - ./staticfiles_data:/app/staticfiles
     ports:
       # Port hôte configurable (mets APP_PORT=4173 dans .env si 8000 est déjà pris sur le NAS).
+      # Derrière un reverse proxy sur le même hôte, supprimez ce bloc et branchez le
+      # conteneur sur le réseau du proxy (bloc `networks` ci-dessous) : tout le trafic
+      # passe alors par le proxy, ce qui rend DJANGO_NUM_PROXIES=1 exact pour tous.
       - "${APP_PORT:-8000}:8000"
+    # networks: [proxy]
+    # Journaux bornés : sans rotation, ceux de Docker grossissent sans limite sur le NAS.
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
     env_file:
       - .env
+
+# Réseau Docker partagé avec le reverse proxy (créé une fois : `docker network create proxy`,
+# et le conteneur du proxy y est branché). Voir docs/deploiement-nas.md.
+# networks:
+#   proxy:
+#     external: true
